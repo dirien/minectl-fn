@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,6 +30,14 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Push only on a push or a manual run on main. Pull requests only build
+      # and never request GCP credentials.
+      PUBLISH: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
+      IMAGE: europe-west4-docker.pkg.dev/minectl-fn/minectl/${{ matrix.image }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +48,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Authenticate to Google Cloud
+        id: auth
+        if: env.PUBLISH == 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Log in to Artifact Registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: europe-west4-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
       - uses: docker/setup-buildx-action@v4
 
       - name: Build ${{ matrix.image }}
@@ -46,10 +72,71 @@ jobs:
         with:
           context: .
           file: Dockerfile.${{ matrix.image }}
-          push: false
-          tags: europe-west4-docker.pkg.dev/minectl-fn/minectl/${{ matrix.image }}:${{ github.sha }}
+          platforms: linux/amd64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+  deploy:
+    needs: docker
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    # Deploys run one after the other in commit order. A newer run waits and
+    # never cancels a running deploy.
+    concurrency:
+      group: deploy-${{ matrix.image }}
+      cancel-in-progress: false
+    env:
+      PROJECT: minectl-fn
+      REGION: europe-west4
+      SERVICE: minectl-${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - java-version
+          - bedrock-version
+          - install-script
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      # During the bootstrap, Terraform creates the services only after the
+      # first images exist. The CI account then has no access to a service
+      # yet, so a missing or not yet accessible service skips the deploy.
+      - name: Check that ${{ env.SERVICE }} exists
+        id: service
+        run: |
+          if error=$(gcloud run services describe "$SERVICE" \
+              --project "$PROJECT" --region "$REGION" --format 'value(name)' 2>&1 >/dev/null); then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$error"
+            echo "::notice title=Deploy skipped::Service $SERVICE does not exist or is not accessible to the CI account yet. Run terraform apply to create it."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy ${{ env.SERVICE }}
+        if: steps.service.outputs.exists == 'true'
+        uses: google-github-actions/deploy-cloudrun@v3
+        with:
+          service: ${{ env.SERVICE }}
+          project_id: ${{ env.PROJECT }}
+          region: ${{ env.REGION }}
+          image: europe-west4-docker.pkg.dev/minectl-fn/minectl/${{ matrix.image }}:${{ github.sha }}
+          # Default labels would cause Terraform drift on the service.
+          skip_default_labels: true
 
   terraform:
     runs-on: ubuntu-latest

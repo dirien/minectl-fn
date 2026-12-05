@@ -15,3 +15,9 @@ variable "image_tag" {
   description = "Image tag that the Cloud Run services use when Terraform creates them."
   default     = "latest"
 }
+
+variable "github_repository" {
+  type        = string
+  description = "GitHub repository (owner/name) whose main branch can push and deploy the images through Workload Identity Federation."
+  default     = "dirien/minectl-fn"
+}

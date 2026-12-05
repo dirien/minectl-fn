@@ -15,3 +15,13 @@ output "domain_mapping_records" {
     mapping.name => mapping.status[0].resource_records
   }
 }
+
+output "workload_identity_provider" {
+  description = "Full resource name of the Workload Identity Federation provider. Set it as the GCP_WORKLOAD_IDENTITY_PROVIDER repository variable."
+  value       = google_iam_workload_identity_pool_provider.github.name
+}
+
+output "ci_service_account_email" {
+  description = "Email of the CI service account. Set it as the GCP_CI_SERVICE_ACCOUNT repository variable."
+  value       = google_service_account.ci.email
+}
