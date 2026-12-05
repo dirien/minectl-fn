@@ -16,7 +16,9 @@ managed here.
 
 State is stored in Pulumi Cloud with the Terraform `remote` backend
 (`tf.pulumi.com`, organization `ediri`, workspace `minectl-fn_prod`). Pulumi
-Cloud shows it as project `minectl-fn`, stack `prod`.
+Cloud shows it as project `minectl-fn`, stack `prod`. Only the state lives in
+Pulumi Cloud. Every `plan` and `apply` runs locally, with your own GCP
+credentials.
 
 ## Requirements
 
@@ -24,6 +26,8 @@ Cloud shows it as project `minectl-fn`, stack `prod`.
 - TFLint v0.66.0
 - gcloud and Docker
 - A Pulumi Cloud access token with write access to the `ediri` organization
+- The Pulumi CLI, for the one-time stack tag step in the bootstrap. It uses the
+  same Pulumi Cloud access token (`pulumi login` or `PULUMI_ACCESS_TOKEN`).
 - A GCP account that has verified `ediri.online` and `minectl.dev` in Google
   Search Console. Domain mappings fail without this. Keep the domains verified
   for the account that deploys.
@@ -42,6 +46,28 @@ A Cloud Run service needs an existing image, so the first setup runs in steps.
    cd infra
    terraform init
    ```
+
+   Then switch the stack to local execution:
+
+   ```bash
+   pulumi stack tag set terraform:execution-mode local -s ediri/minectl-fn/prod
+   ```
+
+   Stacks that the Terraform CLI creates default to
+   [remote execution](https://www.pulumi.com/docs/integrations/terraform/remote-execution/).
+   Remote runs fail with a 403 and have no GCP credentials. You must set this
+   tag only once per stack.
+
+   For a one-off run without the tag, set `export TF_FORCE_LOCAL_BACKEND=1`.
+   Terraform then keeps the state in Pulumi Cloud and runs the operation
+   locally.
+
+   Stack tags are not part of the Terraform code. The `remote` backend block
+   has no setting for the execution mode. A resource in this configuration
+   cannot set the tag either: while the stack is in remote mode, the `apply`
+   that would create the resource itself runs remotely and fails. Each new
+   workspace, for example a future `minectl-fn_staging`, needs the same tag
+   after its first `terraform init`.
 
 3. Create the Artifact Registry repository. This also enables the APIs
    through `depends_on`:
@@ -69,6 +95,19 @@ A Cloud Run service needs an existing image, so the first setup runs in steps.
    The managed certificates for the domain mappings take a while to
    provision. `terraform output domain_mapping_records` shows the DNS records
    that each mapping expects.
+
+## Troubleshooting
+
+An error like `[403] You do not have permission to perform this operation`
+with a `https://tf.pulumi.com/app/.../runs/...` URL means that the stack is
+still in remote mode. Check the tag:
+
+```bash
+pulumi stack tag ls -s ediri/minectl-fn/prod
+```
+
+The output must show `terraform:execution-mode  local`. If not, set the tag
+as shown in Bootstrap step 2.
 
 ## Deploy a new image
 
