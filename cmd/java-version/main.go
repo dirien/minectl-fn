@@ -63,11 +63,15 @@ type MinecraftBinaryDetails struct {
 
 // service answers requests with data from the Mojang upstream services.
 type service struct {
-	client *resty.Client
+	client      *resty.Client
+	manifestURL string
 }
 
 func newService() *service {
-	return &service{client: resty.New().SetTimeout(upstreamTimeout)}
+	return &service{
+		client:      resty.New().SetTimeout(upstreamTimeout),
+		manifestURL: versionManifestURL,
+	}
 }
 
 func main() {
@@ -110,43 +114,66 @@ func (s *service) getServerVersion(writer http.ResponseWriter, request *http.Req
 	s.writeDownloadURL(request.Context(), writer, manifest, manifest.Latest.Release)
 }
 
-// writeDownloadURL writes the server download URL of version. It writes an
-// empty body when the manifest does not list the version.
+// writeDownloadURL writes the server download URL of version. It writes 404
+// when the manifest does not list the version or when the version has no
+// server download.
 func (s *service) writeDownloadURL(
 	ctx context.Context,
 	writer http.ResponseWriter,
 	manifest *JavaManifest,
 	version string,
 ) {
-	for _, item := range manifest.Versions {
-		if item.ID != version {
-			continue
-		}
-
-		var details MinecraftBinaryDetails
-
-		err := s.getJSON(ctx, item.URL, &details)
-		if err != nil {
-			http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-
-			return
-		}
-
-		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-
-		_, err = writer.Write([]byte(details.Downloads.Server.URL))
-		if err != nil {
-			log.Printf("failed to write response: %v", err)
-		}
+	detailsURL, found := manifest.detailsURL(version)
+	if !found {
+		writeNotFound(writer, version)
 
 		return
 	}
+
+	var details MinecraftBinaryDetails
+
+	err := s.getJSON(ctx, detailsURL, &details)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusServiceUnavailable)
+
+		return
+	}
+
+	if details.Downloads.Server.URL == "" {
+		writeNotFound(writer, version)
+
+		return
+	}
+
+	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+
+	_, err = writer.Write([]byte(details.Downloads.Server.URL))
+	if err != nil {
+		log.Printf("failed to write response: %v", err)
+	}
+}
+
+// detailsURL returns the URL of the details of version. It reports false when
+// the manifest does not list the version.
+func (m *JavaManifest) detailsURL(version string) (string, bool) {
+	for _, item := range m.Versions {
+		if item.ID == version {
+			return item.URL, true
+		}
+	}
+
+	return "", false
+}
+
+// writeNotFound writes 404 for a version without a server binary.
+func writeNotFound(writer http.ResponseWriter, version string) {
+	http.Error(writer, "server binary not found for version "+version, http.StatusNotFound)
 }
 
 func (s *service) getVersionManifest(ctx context.Context) (*JavaManifest, error) {
 	var manifest JavaManifest
 
-	err := s.getJSON(ctx, versionManifestURL, &manifest)
+	err := s.getJSON(ctx, s.manifestURL, &manifest)
 	if err != nil {
 		return nil, err
 	}
