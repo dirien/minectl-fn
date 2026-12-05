@@ -62,9 +62,12 @@ A Cloud Run service needs an existing image, so the first setup runs in steps.
    Terraform then keeps the state in Pulumi Cloud and runs the operation
    locally.
 
-   Stack tags are not part of the Terraform code. Each new workspace, for
-   example a future `minectl-fn_staging`, needs the same tag after its first
-   `terraform init`.
+   Stack tags are not part of the Terraform code. The `remote` backend block
+   has no setting for the execution mode. A resource in this configuration
+   cannot set the tag either: while the stack is in remote mode, the `apply`
+   that would create the resource itself runs remotely and fails. Each new
+   workspace, for example a future `minectl-fn_staging`, needs the same tag
+   after its first `terraform init`.
 
 3. Create the Artifact Registry repository. This also enables the APIs
    through `depends_on`:
