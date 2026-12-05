@@ -48,8 +48,20 @@ jobs:
       # Enable GitHub auto-merge for every update type (patch, minor and major).
       # Requires "Allow auto-merge" in the repository settings. GitHub merges the
       # PR once branch protection requirements (e.g. required checks) are met.
+      #
+      # When the target branch has no protection rules, GitHub refuses to
+      # enable auto-merge ("Protected branch rules not configured") unless the
+      # PR is already in a clean state, which races with other merges into the
+      # base branch. In that case merge directly; the "Build and test" job above
+      # has already passed for this exact head commit.
       - name: Enable auto-merge
-        run: gh pr merge --auto --squash "$PR_URL"
+        run: |
+          if gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"; then
+            exit 0
+          fi
+          echo "Auto-merge could not be enabled; merging directly."
+          gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
