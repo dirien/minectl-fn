@@ -1,21 +1,33 @@
+// Package main serves the download URLs of the Minecraft Java server.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/gorilla/mux"
+
+	"github.com/minectl-fn/internal/buildinfo"
+	"github.com/minectl-fn/internal/httpserver"
 )
 
-var (
-	version string
-	commit  string
+const (
+	// versionManifestURL is the Mojang API that lists all Java server versions.
+	versionManifestURL = "https://launchermeta.mojang.com/mc/game/version_manifest.json"
+
+	// upstreamTimeout limits each upstream request.
+	upstreamTimeout = 10 * time.Second
 )
 
+var errUpstreamStatus = errors.New("upstream returned an error status")
+
+// JavaManifest is the Mojang version manifest.
 type JavaManifest struct {
 	Latest struct {
 		Release  string `json:"release"`
@@ -30,6 +42,7 @@ type JavaManifest struct {
 	} `json:"versions"`
 }
 
+// MinecraftBinaryDetails holds the details of one Java server version.
 type MinecraftBinaryDetails struct {
 	Downloads struct {
 		Server struct {
@@ -48,72 +61,114 @@ type MinecraftBinaryDetails struct {
 	Type        string    `json:"type"`
 }
 
+// service answers requests with data from the Mojang upstream services.
+type service struct {
+	client *resty.Client
+}
+
+func newService() *service {
+	return &service{client: resty.New().SetTimeout(upstreamTimeout)}
+}
+
 func main() {
-	println("minectl-fn - java-version")
-	println(version + " " + commit)
+	info := buildinfo.Read()
+	log.Printf("minectl-fn - java-version %s %s", info.Version, info.Commit)
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-		log.Printf("No port specified, defaulting to %s", port)
-
-	}
-
-	r := mux.NewRouter()
-	r.HandleFunc("/latest", getServerVersion)
-	r.HandleFunc("/binary/{version}", getServerUrl)
-
-	log.Printf("Listening on port %s", port)
-
-	err := http.ListenAndServe(":"+port, r)
+	err := httpserver.ListenAndServe(context.Background(), newService().router())
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func getServerUrl(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	version := vars["version"]
-	writeDownloadURL(version, w)
+func (s *service) router() *mux.Router {
+	router := mux.NewRouter()
+	router.HandleFunc("/latest", s.getServerVersion)
+	router.HandleFunc("/binary/{version}", s.getServerURL)
+
+	return router
 }
 
-func writeDownloadURL(version string, writer http.ResponseWriter) {
-	javaManifest := getVersionManifest(writer)
-	client := resty.New()
-	for _, item := range javaManifest.Versions {
-		if version == item.ID {
-			resp, err := client.R().Get(item.URL)
-			if err != nil {
-				http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-			}
-			minecraftBinaryDetails := MinecraftBinaryDetails{}
-			if err := json.Unmarshal(resp.Body(), &minecraftBinaryDetails); err != nil {
-				http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-			}
-			_, err = writer.Write([]byte(minecraftBinaryDetails.Downloads.Server.URL))
-			if err != nil {
-				http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-			}
-
-		}
-	}
-}
-
-func getVersionManifest(w http.ResponseWriter) *JavaManifest {
-	client := resty.New()
-
-	resp, err := client.R().Get("https://launchermeta.mojang.com/mc/game/version_manifest.json")
+func (s *service) getServerURL(writer http.ResponseWriter, request *http.Request) {
+	manifest, err := s.getVersionManifest(request.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		http.Error(writer, err.Error(), http.StatusServiceUnavailable)
+
+		return
 	}
-	javaManifest := JavaManifest{}
-	if err := json.Unmarshal(resp.Body(), &javaManifest); err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-	}
-	return &javaManifest
+
+	s.writeDownloadURL(request.Context(), writer, manifest, mux.Vars(request)["version"])
 }
 
-func getServerVersion(w http.ResponseWriter, r *http.Request) {
-	javaManifest := getVersionManifest(w)
-	writeDownloadURL(javaManifest.Latest.Release, w)
+func (s *service) getServerVersion(writer http.ResponseWriter, request *http.Request) {
+	manifest, err := s.getVersionManifest(request.Context())
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusServiceUnavailable)
+
+		return
+	}
+
+	s.writeDownloadURL(request.Context(), writer, manifest, manifest.Latest.Release)
+}
+
+// writeDownloadURL writes the server download URL of version. It writes an
+// empty body when the manifest does not list the version.
+func (s *service) writeDownloadURL(
+	ctx context.Context,
+	writer http.ResponseWriter,
+	manifest *JavaManifest,
+	version string,
+) {
+	for _, item := range manifest.Versions {
+		if item.ID != version {
+			continue
+		}
+
+		var details MinecraftBinaryDetails
+
+		err := s.getJSON(ctx, item.URL, &details)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusServiceUnavailable)
+
+			return
+		}
+
+		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+
+		_, err = writer.Write([]byte(details.Downloads.Server.URL))
+		if err != nil {
+			log.Printf("failed to write response: %v", err)
+		}
+
+		return
+	}
+}
+
+func (s *service) getVersionManifest(ctx context.Context) (*JavaManifest, error) {
+	var manifest JavaManifest
+
+	err := s.getJSON(ctx, versionManifestURL, &manifest)
+	if err != nil {
+		return nil, err
+	}
+
+	return &manifest, nil
+}
+
+// getJSON sends a GET request to url and decodes the JSON response into target.
+func (s *service) getJSON(ctx context.Context, url string, target any) error {
+	resp, err := s.client.R().SetContext(ctx).Get(url)
+	if err != nil {
+		return fmt.Errorf("get %s: %w", url, err)
+	}
+
+	if resp.IsError() {
+		return fmt.Errorf("get %s: %w: %d", url, errUpstreamStatus, resp.StatusCode())
+	}
+
+	err = json.Unmarshal(resp.Body(), target)
+	if err != nil {
+		return fmt.Errorf("decode %s: %w", url, err)
+	}
+
+	return nil
 }
