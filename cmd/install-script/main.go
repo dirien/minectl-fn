@@ -1,45 +1,44 @@
+// Package main serves the minectl install script.
 package main
 
 import (
+	"context"
 	_ "embed"
 	"log"
 	"net/http"
-	"os"
 
 	"github.com/gorilla/mux"
-)
 
-var (
-	version string
-	commit  string
+	"github.com/minectl-fn/internal/buildinfo"
+	"github.com/minectl-fn/internal/httpserver"
 )
 
 //go:embed install.sh
 var installShell string
 
 func main() {
-	println("minectl-fn - install-script")
-	println(version + " " + commit)
+	info := buildinfo.Read()
+	log.Printf("minectl-fn - install-script %s %s", info.Version, info.Commit)
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-		log.Printf("No port specified, defaulting to %s", port)
-
-	}
-	r := mux.NewRouter()
-	log.Printf("Listening on port %s", port)
-	r.HandleFunc("/", func(writer http.ResponseWriter, request *http.Request) {
-		_, err := writer.Write([]byte(installShell))
-		if err != nil {
-			http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-		}
-	})
-	r.HandleFunc("/install.ps1", func(writer http.ResponseWriter, request *http.Request) {
-
-	})
-	err := http.ListenAndServe(":"+port, r)
+	err := httpserver.ListenAndServe(context.Background(), newRouter())
 	if err != nil {
 		log.Fatal(err)
+	}
+}
+
+func newRouter() *mux.Router {
+	router := mux.NewRouter()
+	router.HandleFunc("/", writeInstallShell)
+	router.HandleFunc("/install.ps1", http.NotFound)
+
+	return router
+}
+
+func writeInstallShell(writer http.ResponseWriter, _ *http.Request) {
+	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+
+	_, err := writer.Write([]byte(installShell))
+	if err != nil {
+		log.Printf("failed to write response: %v", err)
 	}
 }

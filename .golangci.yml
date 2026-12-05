@@ -1,0 +1,28 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Deprecated linters. Each has a replacement that stays enabled through
+    # "default: all", and the old and new versions report the same findings.
+    # wsl_v5 replaces wsl.
+    - wsl
+    # exhaustruct_v5 replaces exhaustruct.
+    - exhaustruct
+    # gomodguard_v2 replaces gomodguard.
+    - gomodguard
+  settings:
+    depguard:
+      rules:
+        main:
+          list-mode: strict
+          allow:
+            - $gostd
+            - github.com/minectl-fn
+            - github.com/gorilla/mux
+            - github.com/go-resty/resty/v2
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
