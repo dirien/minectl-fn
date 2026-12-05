@@ -3,13 +3,27 @@
 Terraform configuration for the minectl-fn services in the GCP project
 `minectl-fn` (region `europe-west4`). It manages:
 
-- the `run.googleapis.com` and `artifactregistry.googleapis.com` APIs,
+- the `run.googleapis.com`, `artifactregistry.googleapis.com`,
+  `iam.googleapis.com`, `iamcredentials.googleapis.com` and
+  `sts.googleapis.com` APIs,
 - the `minectl` Artifact Registry Docker repository,
 - the Cloud Run services `minectl-java-version`, `minectl-bedrock-version` and
-  `minectl-install-script`,
+  `minectl-install-script`, which run as the `minectl-fn-run` service account,
 - the domain mappings `java-version.minectl.ediri.online`,
   `bedrock-version.minectl.ediri.online` and `get.minectl.dev`,
-- public (`allUsers`) `roles/run.invoker` access to each service.
+- public (`allUsers`) `roles/run.invoker` access to each service,
+- the Workload Identity Federation pool `github` and its provider
+  `github-actions` for GitHub Actions OIDC tokens,
+- the `minectl-fn-ci` service account for the `build` workflow, with:
+  - `roles/iam.workloadIdentityUser` for workflow runs of
+    `dirien/minectl-fn`,
+  - `roles/artifactregistry.writer` on the `minectl` repository,
+  - `roles/run.developer` on the three services,
+  - `roles/iam.serviceAccountUser` on `minectl-fn-run`.
+
+The CI account has no project-level role. The provider accepts only tokens of
+the `main` branch of `dirien/minectl-fn`, so pull requests, other branches and
+forks cannot get GCP credentials. No service account key exists.
 
 The GCP project and the DNS records (CNAME to `ghs.googlehosted.com`) are not
 managed here.
@@ -24,7 +38,11 @@ credentials.
 
 - Terraform >= 1.7 (CI uses 1.17.x)
 - TFLint v0.66.0
-- gcloud and Docker
+- gcloud
+- The GitHub CLI (`gh`), with admin access to `dirien/minectl-fn`, to set the
+  repository variables and start the `build` workflow
+- Docker is optional. CI builds and pushes the images. Local builds are only a
+  fallback on amd64 hosts, see [Deploy a new image](#deploy-a-new-image).
 - A Pulumi Cloud access token with write access to the `ediri` organization
 - The Pulumi CLI, for the one-time stack tag step in the bootstrap. It uses the
   same Pulumi Cloud access token (`pulumi login` or `PULUMI_ACCESS_TOKEN`).
@@ -35,9 +53,31 @@ credentials.
 ## Bootstrap
 
 A Cloud Run service needs an existing image, so the first setup runs in steps.
+CI builds and pushes the images, so the bootstrap needs no local Docker.
 
 1. Delete the old hand-made Cloud Run services and domain mappings. A domain
-   can map to only one service.
+   can map to only one service, and Terraform must create the services itself.
+   The old resources are the services `minectl-java-version`,
+   `minectl-bedrock-version` and `minectl-install-script`, and the domain
+   mappings `java-version.minectl.ediri.online`,
+   `bedrock-version.minectl.ediri.online` and `get.minectl.dev`:
+
+   ```bash
+   for domain in java-version.minectl.ediri.online \
+       bedrock-version.minectl.ediri.online get.minectl.dev; do
+     gcloud beta run domain-mappings delete --domain "$domain" \
+       --project minectl-fn --region europe-west4 --quiet
+   done
+
+   for service in minectl-java-version minectl-bedrock-version \
+       minectl-install-script; do
+     gcloud run services delete "$service" \
+       --project minectl-fn --region europe-west4 --quiet
+   done
+   ```
+
+   In a new project these resources do not exist. Skip this step there.
+
 2. Log in to the state backend and initialize:
 
    ```bash
@@ -69,32 +109,53 @@ A Cloud Run service needs an existing image, so the first setup runs in steps.
    workspace, for example a future `minectl-fn_staging`, needs the same tag
    after its first `terraform init`.
 
-3. Create the Artifact Registry repository. This also enables the APIs
-   through `depends_on`:
+3. Create the Artifact Registry repository and the CI identity. This also
+   enables the APIs:
 
    ```bash
-   terraform apply -target=google_artifact_registry_repository.minectl
+   terraform apply \
+     -target=google_project_service.apis \
+     -target=google_artifact_registry_repository.minectl \
+     -target=google_iam_workload_identity_pool.github \
+     -target=google_iam_workload_identity_pool_provider.github \
+     -target=google_service_account.ci \
+     -target=google_service_account_iam_member.ci_workload_identity_user \
+     -target=google_artifact_registry_repository_iam_member.ci_writer
    ```
 
-4. Build and push the three images from the repository root:
+4. Set the repository variables that the `build` workflow uses. The provider
+   name contains the project number, so it comes from the Terraform output:
 
    ```bash
-   gcloud auth configure-docker europe-west4-docker.pkg.dev
-   make docker-build-java-version docker-push-java-version
-   make docker-build-bedrock-version docker-push-bedrock-version
-   make docker-build-install-script docker-push-install-script
+   gh variable set GCP_WORKLOAD_IDENTITY_PROVIDER --repo dirien/minectl-fn \
+     --body "$(terraform output -raw workload_identity_provider)"
+   gh variable set GCP_CI_SERVICE_ACCOUNT --repo dirien/minectl-fn \
+     --body "$(terraform output -raw ci_service_account_email)"
    ```
 
-5. Apply the rest:
+   These are repository variables, not secrets. They hold no credentials.
+
+5. Run the `build` workflow on `main` to build and push the three images:
 
    ```bash
-   cd infra
+   gh workflow run build --repo dirien/minectl-fn --ref main
+   gh run watch --repo dirien/minectl-fn
+   ```
+
+   The `docker` jobs push each image with the commit SHA tag and `latest`.
+   The `deploy` jobs show a "Deploy skipped" notice, because the services do
+   not exist yet. They do not fail.
+
+6. Apply the rest:
+
+   ```bash
    terraform apply
    ```
 
-   The managed certificates for the domain mappings take a while to
-   provision. `terraform output domain_mapping_records` shows the DNS records
-   that each mapping expects.
+   Terraform creates the services with the `latest` images. The managed
+   certificates for the domain mappings take a while to provision.
+   `terraform output domain_mapping_records` shows the DNS records that each
+   mapping expects.
 
 ## Troubleshooting
 
@@ -111,10 +172,30 @@ as shown in Bootstrap step 2.
 
 ## Deploy a new image
 
-Terraform ignores changes to the container image. To deploy, push a new image
-and roll it out:
+Merge to `main`. The `build` workflow then builds the three images for
+`linux/amd64`, pushes them with the commit SHA tag and `latest`, and deploys
+the commit SHA image to each Cloud Run service. Deploys on `main` run one
+after the other and never cancel each other.
+
+To redeploy without a code change, run the workflow manually on `main`:
 
 ```bash
+gh workflow run build --repo dirien/minectl-fn --ref main
+```
+
+Pull requests only build the images. They do not push or deploy.
+
+Terraform ignores changes to the container image, and the deploy adds no
+labels, so `terraform plan` shows no changes after a CI deploy. CI changes only
+the image. Change the service account, environment and other settings in
+Terraform.
+
+Fallback for amd64 hosts only: Cloud Run runs only `linux/amd64` images, and
+the `make` targets build for the host architecture. On an arm64 machine, for
+example Apple Silicon, use the workflow instead. On an amd64 host:
+
+```bash
+gcloud auth configure-docker europe-west4-docker.pkg.dev
 make docker-build-java-version docker-push-java-version
 gcloud run deploy minectl-java-version \
   --project minectl-fn --region europe-west4 \
