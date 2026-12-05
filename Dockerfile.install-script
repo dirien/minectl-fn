@@ -1,4 +1,4 @@
-FROM golang:1.17-buster as builder
+FROM golang:1.27-trixie AS builder
 WORKDIR /fn
 
 COPY go.* ./
@@ -8,6 +8,6 @@ COPY . ./
 
 RUN make build-install-script
 
-FROM alpine:3.16.2
+FROM alpine:3.25.0
 COPY --from=builder /fn/bin/install-script /fn/install-script
 CMD ["/fn/install-script"]

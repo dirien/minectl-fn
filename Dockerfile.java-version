@@ -1,4 +1,4 @@
-FROM golang:1.17-buster as builder
+FROM golang:1.27-trixie AS builder
 WORKDIR /fn
 
 COPY go.* ./
@@ -8,9 +8,9 @@ COPY . ./
 
 RUN make build-java-version
 
-FROM debian:buster-slim
+FROM debian:trixie-slim
 
-RUN set -x && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+RUN set -x && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 

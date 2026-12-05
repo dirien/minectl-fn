@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -100,7 +101,7 @@ func writeLatestDownloadURL(writer http.ResponseWriter, _ *http.Request) {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
 		return
 	}
-	defer res.Body.Close()
+	defer closeBody(res.Body)
 
 	if !isSuccess(res.StatusCode) {
 		http.Error(writer, fmt.Sprintf("download links returned status %d", res.StatusCode), http.StatusBadGateway)
@@ -122,6 +123,13 @@ func writeLatestDownloadURL(writer http.ResponseWriter, _ *http.Request) {
 	http.Error(writer, fmt.Sprintf("no %s entry in download links", bedrockServerLinuxType), http.StatusBadGateway)
 }
 
+// closeBody closes an upstream response body and logs a failure.
+func closeBody(body io.Closer) {
+	if err := body.Close(); err != nil {
+		log.Printf("failed to close upstream response body: %v", err)
+	}
+}
+
 func writeDownloadURL(version string, writer http.ResponseWriter) {
 	url := fmt.Sprintf(downloadURLFormat, version)
 	req, err := newUpstreamRequest(http.MethodHead, url)
@@ -134,7 +142,7 @@ func writeDownloadURL(version string, writer http.ResponseWriter) {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
 		return
 	}
-	res.Body.Close()
+	closeBody(res.Body)
 
 	if !isSuccess(res.StatusCode) {
 		http.Error(writer, fmt.Sprintf("server binary not found for version %s", version), http.StatusNotFound)
