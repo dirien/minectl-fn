@@ -1,24 +1,22 @@
 PROJECT-ID    := minectl-fn
 REGION        := europe-west4
 REGISTRY      := $(REGION)-docker.pkg.dev/$(PROJECT-ID)/minectl
-GOBIN         ?= $(shell go env GOPATH)/bin
-GOLANGCI_LINT_VERSION := v2.15.0
 FILES         := $(shell find * -type f ! -path 'vendor/*' -name '*.go')
 .DEFAULT_GOAL := help
-Version       := $(shell git describe --tags --dirty 2>/dev/null)
-GitCommit     := $(shell git rev-parse HEAD 2>/dev/null)
+GOBIN         ?= $(shell go env GOPATH)/bin
+
+GOLANGCI_LINT_VERSION := v2.15.0
+GOLANGCI_LINT         := $(GOBIN)/golangci-lint
 
 
 .PHONY: lint
 lint: golangci-lint ## Lint the Go code
 
 .PHONY: golangci-lint
-golangci-lint: ## Format and lint the Go code with golangci-lint v2
-	@hash golangci-lint > /dev/null 2>&1; if [ $$? -ne 0 ]; then \
-		GOBIN=$(GOBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION); \
-	fi
-	golangci-lint fmt
-	golangci-lint run --timeout 10m
+golangci-lint: ## Run golangci-lint with the settings in .golangci.yml
+	@$(GOLANGCI_LINT) version 2>/dev/null | grep -q "version $(GOLANGCI_LINT_VERSION:v%=%) " || \
+		GOBIN=$(GOBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	$(GOLANGCI_LINT) run --timeout 10m ./...
 
 .PHONY: tf-lint
 tf-lint: ## Format-check, validate and lint the Terraform configuration in infra/
@@ -43,7 +41,7 @@ docker-push-java-version: ## Push the java-version image to Artifact Registry
 .PHONY: build-java-version
 build-java-version: clean test ## Build the binaries
 	mkdir -p bin/
-	CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w -X main.version=$(Version) -X main.commit=$(GitCommit)" -a -installsuffix cgo -o bin/java-version ./cmd/java-version
+	CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w" -a -installsuffix cgo -o bin/java-version ./cmd/java-version
 
 .PHONY: docker-build-bedrock-version
 docker-build-bedrock-version: ## Build the bedrock-version image
@@ -56,7 +54,7 @@ docker-push-bedrock-version: ## Push the bedrock-version image to Artifact Regis
 .PHONY: build-bedrock-version
 build-bedrock-version: clean test ## Build the binaries
 	mkdir -p bin/
-	CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w -X main.version=$(Version) -X main.commit=$(GitCommit)" -a -installsuffix cgo -o bin/bedrock-version ./cmd/bedrock-version
+	CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w" -a -installsuffix cgo -o bin/bedrock-version ./cmd/bedrock-version
 
 .PHONY: docker-build-install-script
 docker-build-install-script: ## Build the install-script image
@@ -69,7 +67,7 @@ docker-push-install-script: ## Push the install-script image to Artifact Registr
 .PHONY: build-install-script
 build-install-script: clean test ## Build the binaries
 	mkdir -p bin/
-	CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w -X main.version=$(Version) -X main.commit=$(GitCommit)" -a -installsuffix cgo -o bin/install-script ./cmd/install-script
+	CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w" -a -installsuffix cgo -o bin/install-script ./cmd/install-script
 
 .PHONY: clean
 clean: ## Remove binary if it exists

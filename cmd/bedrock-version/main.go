@@ -1,38 +1,45 @@
+// Package main serves the download URLs of the Minecraft Bedrock server.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"os"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
+
+	"github.com/minectl-fn/internal/buildinfo"
+	"github.com/minectl-fn/internal/httpserver"
 )
 
-// userAgent is sent on every upstream request. minecraft.net (Akamai) does not
-// answer requests that use the default Go User-Agent.
-const userAgent = "Mozilla/5.0"
+const (
+	// userAgent is sent on every upstream request. minecraft.net (Akamai) does
+	// not answer requests that use the default Go User-Agent.
+	userAgent = "Mozilla/5.0"
 
-// bedrockServerLinuxType is the downloadType of the Linux Bedrock server
-// entry in the Mojang download links API.
-const bedrockServerLinuxType = "serverBedrockLinux"
+	// bedrockServerLinuxType is the downloadType of the Linux Bedrock server
+	// entry in the Mojang download links API.
+	bedrockServerLinuxType = "serverBedrockLinux"
 
-var (
-	version string
-	commit  string
+	// defaultDownloadURLFormat builds the Bedrock server download URL for a version.
+	defaultDownloadURLFormat = "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-%s.zip"
+
+	// defaultDownloadLinksURL is the Mojang API that lists the current download links.
+	defaultDownloadLinksURL = "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links"
+
+	// versionAlphabet holds the only characters that a Bedrock version contains.
+	versionAlphabet = "0123456789."
+
+	// upstreamTimeout limits each upstream request.
+	upstreamTimeout = 10 * time.Second
 )
 
-var (
-	// downloadURLFormat builds the Bedrock server download URL for a version.
-	downloadURLFormat = "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-%s.zip"
-	// downloadLinksURL is the Mojang API that lists the current download links.
-	downloadLinksURL = "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links"
-	// httpClient sends all upstream requests.
-	httpClient = &http.Client{Timeout: 10 * time.Second}
-)
+var errUpstreamStatus = errors.New("upstream returned an error status")
 
 type downloadLinks struct {
 	Result struct {
@@ -43,110 +50,165 @@ type downloadLinks struct {
 	} `json:"result"`
 }
 
-func main() {
-	println("minectl-fn - bedrock-versions")
-	println(version + " " + commit)
+// service answers requests with data from the Mojang upstream services.
+type service struct {
+	// downloadURLFormat builds the Bedrock server download URL for a version.
+	downloadURLFormat string
+	// downloadLinksURL is the API that lists the current download links.
+	downloadLinksURL string
+	// client sends all upstream requests.
+	client *http.Client
+}
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-		log.Printf("No port specified, defaulting to %s", port)
+func newService() *service {
+	return &service{
+		downloadURLFormat: defaultDownloadURLFormat,
+		downloadLinksURL:  defaultDownloadLinksURL,
+		client: &http.Client{
+			Transport:     nil,
+			CheckRedirect: nil,
+			Jar:           nil,
+			Timeout:       upstreamTimeout,
+		},
 	}
+}
 
-	log.Printf("Listening on port %s", port)
-	err := http.ListenAndServe(":"+port, newRouter())
+func main() {
+	info := buildinfo.Read()
+	log.Printf("minectl-fn - bedrock-version %s %s", info.Version, info.Commit)
+
+	err := httpserver.ListenAndServe(context.Background(), newService().router())
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func newRouter() *mux.Router {
-	r := mux.NewRouter()
-	r.HandleFunc("/latest", writeLatestDownloadURL)
-	r.HandleFunc("/binary/{version}", func(writer http.ResponseWriter, request *http.Request) {
-		writeDownloadURL(mux.Vars(request)["version"], writer)
-	})
-	return r
+func (s *service) router() *mux.Router {
+	router := mux.NewRouter()
+	router.HandleFunc("/latest", s.writeLatestDownloadURL)
+	router.HandleFunc("/binary/{version}", s.writeDownloadURL)
+
+	return router
 }
 
-func newUpstreamRequest(method, url string) (*http.Request, error) {
-	req, err := http.NewRequest(method, url, nil)
-	if err != nil {
-		return nil, err
+// sanitizeVersion checks that version contains only dot-separated decimal
+// numbers, such as 1.17.10.04, and returns a copy that is built only from
+// versionAlphabet. The copy is safe to put in an upstream URL and in the
+// response. Leading zeros stay, because Mojang uses them in version numbers.
+func sanitizeVersion(version string) (string, bool) {
+	for part := range strings.SplitSeq(version, ".") {
+		if part == "" {
+			return "", false
+		}
 	}
-	req.Header.Set("User-Agent", userAgent)
-	return req, nil
+
+	var sanitized strings.Builder
+
+	for index := range len(version) {
+		position := strings.IndexByte(versionAlphabet, version[index])
+		if position < 0 {
+			return "", false
+		}
+
+		sanitized.WriteByte(versionAlphabet[position])
+	}
+
+	return sanitized.String(), true
 }
 
-func isSuccess(statusCode int) bool {
-	return statusCode >= 200 && statusCode < 300
+// do sends a request with method to url and returns the response when it has
+// a success status. The caller must close the response body.
+func (s *service) do(ctx context.Context, method, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+
+	req.Header.Set("User-Agent", userAgent)
+
+	res, err := s.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send request: %w", err)
+	}
+
+	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
+		closeBody(res)
+
+		return nil, fmt.Errorf("%w: %d", errUpstreamStatus, res.StatusCode)
+	}
+
+	return res, nil
+}
+
+func closeBody(res *http.Response) {
+	err := res.Body.Close()
+	if err != nil {
+		log.Printf("failed to close upstream response: %v", err)
+	}
 }
 
 func writeURL(writer http.ResponseWriter, url string) {
 	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	writer.WriteHeader(http.StatusOK)
-	if _, err := writer.Write([]byte(url)); err != nil {
+
+	_, err := writer.Write([]byte(url))
+	if err != nil {
 		log.Printf("failed to write response: %v", err)
 	}
 }
 
-func writeLatestDownloadURL(writer http.ResponseWriter, _ *http.Request) {
-	req, err := newUpstreamRequest(http.MethodGet, downloadLinksURL)
+func (s *service) writeLatestDownloadURL(writer http.ResponseWriter, request *http.Request) {
+	res, err := s.do(request.Context(), http.MethodGet, s.downloadLinksURL)
 	if err != nil {
-		http.Error(writer, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	res, err := httpClient.Do(req)
-	if err != nil {
-		http.Error(writer, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer closeBody(res.Body)
+		http.Error(writer, "download links: "+err.Error(), http.StatusBadGateway)
 
-	if !isSuccess(res.StatusCode) {
-		http.Error(writer, fmt.Sprintf("download links returned status %d", res.StatusCode), http.StatusBadGateway)
 		return
 	}
+	defer closeBody(res)
 
 	var links downloadLinks
-	if err := json.NewDecoder(res.Body).Decode(&links); err != nil {
-		http.Error(writer, fmt.Sprintf("failed to decode download links: %v", err), http.StatusBadGateway)
+
+	err = json.NewDecoder(res.Body).Decode(&links)
+	if err != nil {
+		http.Error(writer, "failed to decode download links: "+err.Error(), http.StatusBadGateway)
+
 		return
 	}
 
 	for _, link := range links.Result.Links {
 		if link.DownloadType == bedrockServerLinuxType && link.DownloadURL != "" {
 			writeURL(writer, link.DownloadURL)
+
 			return
 		}
 	}
-	http.Error(writer, fmt.Sprintf("no %s entry in download links", bedrockServerLinuxType), http.StatusBadGateway)
+
+	http.Error(writer, "no "+bedrockServerLinuxType+" entry in download links", http.StatusBadGateway)
 }
 
-// closeBody closes an upstream response body and logs a failure.
-func closeBody(body io.Closer) {
-	if err := body.Close(); err != nil {
-		log.Printf("failed to close upstream response body: %v", err)
-	}
-}
+func (s *service) writeDownloadURL(writer http.ResponseWriter, request *http.Request) {
+	version, ok := sanitizeVersion(mux.Vars(request)["version"])
+	if !ok {
+		http.Error(writer, "invalid version", http.StatusBadRequest)
 
-func writeDownloadURL(version string, writer http.ResponseWriter) {
-	url := fmt.Sprintf(downloadURLFormat, version)
-	req, err := newUpstreamRequest(http.MethodHead, url)
-	if err != nil {
-		http.Error(writer, err.Error(), http.StatusBadRequest)
 		return
 	}
-	res, err := httpClient.Do(req)
+
+	url := fmt.Sprintf(s.downloadURLFormat, version)
+
+	res, err := s.do(request.Context(), http.MethodHead, url)
+	if errors.Is(err, errUpstreamStatus) {
+		http.Error(writer, "server binary not found for version "+version, http.StatusNotFound)
+
+		return
+	}
+
 	if err != nil {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
-		return
-	}
-	closeBody(res.Body)
 
-	if !isSuccess(res.StatusCode) {
-		http.Error(writer, fmt.Sprintf("server binary not found for version %s", version), http.StatusNotFound)
 		return
 	}
+
+	closeBody(res)
 	writeURL(writer, url)
 }
