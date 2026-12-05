@@ -1,21 +1,46 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-
-	"github.com/gocolly/colly/v2"
-	goversion "github.com/hashicorp/go-version"
+	"time"
 
 	"github.com/gorilla/mux"
 )
+
+// userAgent is sent on every upstream request. minecraft.net (Akamai) does not
+// answer requests that use the default Go User-Agent.
+const userAgent = "Mozilla/5.0"
+
+// bedrockServerLinuxType is the downloadType of the Linux Bedrock server
+// entry in the Mojang download links API.
+const bedrockServerLinuxType = "serverBedrockLinux"
 
 var (
 	version string
 	commit  string
 )
+
+var (
+	// downloadURLFormat builds the Bedrock server download URL for a version.
+	downloadURLFormat = "https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-%s.zip"
+	// downloadLinksURL is the Mojang API that lists the current download links.
+	downloadLinksURL = "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links"
+	// httpClient sends all upstream requests.
+	httpClient = &http.Client{Timeout: 10 * time.Second}
+)
+
+type downloadLinks struct {
+	Result struct {
+		Links []struct {
+			DownloadType string `json:"downloadType"`
+			DownloadURL  string `json:"downloadUrl"`
+		} `json:"links"`
+	} `json:"result"`
+}
 
 func main() {
 	println("minectl-fn - bedrock-versions")
@@ -25,73 +50,95 @@ func main() {
 	if port == "" {
 		port = "8080"
 		log.Printf("No port specified, defaulting to %s", port)
-
 	}
-	r := mux.NewRouter()
-	log.Printf("Listening on port %s", port)
-	r.HandleFunc("/latest", func(writer http.ResponseWriter, request *http.Request) {
-		c := colly.NewCollector()
-		latestVersion, _ := goversion.NewVersion("0.0.0")
-		c.OnHTML("table.wikitable", func(e *colly.HTMLElement) {
-			e.ForEach("th", func(_ int, el *colly.HTMLElement) {
-				bedrockVersion, err := goversion.NewVersion(el.Text)
-				if err == nil {
-					if bedrockVersion.GreaterThan(latestVersion) {
-						latestVersion = bedrockVersion
-					}
-				}
 
-			})
-			fmt.Println(latestVersion.Original())
-			writeDownloadURL(latestVersion.Original(), writer)
-		})
-		err := c.Visit("https://minecraft.fandom.com/wiki/Bedrock_Dedicated_Server")
-		if err != nil {
-			http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-		}
-		/*
-			Scraping from GCP is not working, probably they block the IP.
-				c := colly.NewCollector()
-				c.UserAgent = "minctl"
-				c.OnHTML("a[data-platform=serverBedrockLinux]", func(e *colly.HTMLElement) {
-					url := e.Attr("href")
-					fmt.Println(url)
-					writer.WriteHeader(http.StatusOK)
-					_, err := writer.Write([]byte(url))
-					if err != nil {
-						http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-					}
-				})
-				err := c.Visit("https://www.minecraft.net/en-us/download/server/bedrock")
-				if err != nil {
-					http.Error(writer, err.Error(), http.StatusServiceUnavailable)
-				}
-		*/
-	})
-	r.HandleFunc("/binary/{version}", func(writer http.ResponseWriter, request *http.Request) {
-		vars := mux.Vars(request)
-		version := vars["version"]
-		writeDownloadURL(version, writer)
-	})
-	err := http.ListenAndServe(":"+port, r)
+	log.Printf("Listening on port %s", port)
+	err := http.ListenAndServe(":"+port, newRouter())
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func writeDownloadURL(version string, writer http.ResponseWriter) {
-	url := fmt.Sprintf("https://minecraft.azureedge.net/bin-linux/bedrock-server-%s.zip", version)
-	res, err := http.Head(url)
+func newRouter() *mux.Router {
+	r := mux.NewRouter()
+	r.HandleFunc("/latest", writeLatestDownloadURL)
+	r.HandleFunc("/binary/{version}", func(writer http.ResponseWriter, request *http.Request) {
+		writeDownloadURL(mux.Vars(request)["version"], writer)
+	})
+	return r
+}
+
+func newUpstreamRequest(method, url string) (*http.Request, error) {
+	req, err := http.NewRequest(method, url, nil)
 	if err != nil {
-		http.Error(writer, err.Error(), http.StatusNotFound)
+		return nil, err
 	}
-	if res.StatusCode == http.StatusNotFound {
-		http.Error(writer, fmt.Sprintf("server binary not found for version %s", version), http.StatusNotFound)
-	} else {
-		writer.WriteHeader(http.StatusOK)
-		_, err := writer.Write([]byte(url))
-		if err != nil {
-			http.Error(writer, err.Error(), http.StatusServiceUnavailable)
+	req.Header.Set("User-Agent", userAgent)
+	return req, nil
+}
+
+func isSuccess(statusCode int) bool {
+	return statusCode >= 200 && statusCode < 300
+}
+
+func writeURL(writer http.ResponseWriter, url string) {
+	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	writer.WriteHeader(http.StatusOK)
+	if _, err := writer.Write([]byte(url)); err != nil {
+		log.Printf("failed to write response: %v", err)
+	}
+}
+
+func writeLatestDownloadURL(writer http.ResponseWriter, _ *http.Request) {
+	req, err := newUpstreamRequest(http.MethodGet, downloadLinksURL)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	res, err := httpClient.Do(req)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer res.Body.Close()
+
+	if !isSuccess(res.StatusCode) {
+		http.Error(writer, fmt.Sprintf("download links returned status %d", res.StatusCode), http.StatusBadGateway)
+		return
+	}
+
+	var links downloadLinks
+	if err := json.NewDecoder(res.Body).Decode(&links); err != nil {
+		http.Error(writer, fmt.Sprintf("failed to decode download links: %v", err), http.StatusBadGateway)
+		return
+	}
+
+	for _, link := range links.Result.Links {
+		if link.DownloadType == bedrockServerLinuxType && link.DownloadURL != "" {
+			writeURL(writer, link.DownloadURL)
+			return
 		}
 	}
+	http.Error(writer, fmt.Sprintf("no %s entry in download links", bedrockServerLinuxType), http.StatusBadGateway)
+}
+
+func writeDownloadURL(version string, writer http.ResponseWriter) {
+	url := fmt.Sprintf(downloadURLFormat, version)
+	req, err := newUpstreamRequest(http.MethodHead, url)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	res, err := httpClient.Do(req)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusBadGateway)
+		return
+	}
+	res.Body.Close()
+
+	if !isSuccess(res.StatusCode) {
+		http.Error(writer, fmt.Sprintf("server binary not found for version %s", version), http.StatusNotFound)
+		return
+	}
+	writeURL(writer, url)
 }
