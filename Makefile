@@ -2,7 +2,6 @@ PROJECT-ID    := minectl-fn
 REGION        := europe-west4
 REGISTRY      := $(REGION)-docker.pkg.dev/$(PROJECT-ID)/minectl
 GOBIN         ?= $(shell go env GOPATH)/bin
-# renovate: datasource=github-releases depName=golangci/golangci-lint
 GOLANGCI_LINT_VERSION := v2.15.0
 FILES         := $(shell find * -type f ! -path 'vendor/*' -name '*.go')
 .DEFAULT_GOAL := help

@@ -25,7 +25,6 @@ jobs:
       - name: Lint
         uses: golangci/golangci-lint-action@v9
         with:
-          # renovate: datasource=github-releases depName=golangci/golangci-lint
           version: v2.15.0
 
   docker:
@@ -62,7 +61,6 @@ jobs:
 
       - uses: hashicorp/setup-terraform@v4
         with:
-          # renovate: datasource=github-releases depName=hashicorp/terraform extractVersion=^v(?<version>.+)$
           terraform_version: 1.17.3
 
       - name: terraform fmt
@@ -76,7 +74,6 @@ jobs:
 
       - uses: terraform-linters/setup-tflint@v6
         with:
-          # renovate: datasource=github-releases depName=terraform-linters/tflint
           tflint_version: v0.66.0
 
       - name: tflint init
