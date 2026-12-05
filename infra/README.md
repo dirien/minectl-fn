@@ -57,10 +57,14 @@ CI builds and pushes the images, so the bootstrap needs no local Docker.
 
 1. Delete the old hand-made Cloud Run services and domain mappings. A domain
    can map to only one service, and Terraform must create the services itself.
-   The old resources are the services `minectl-java-version`,
+   The old resources are the services `minect-java-version`,
    `minectl-bedrock-version` and `minectl-install-script`, and the domain
    mappings `java-version.minectl.ediri.online`,
-   `bedrock-version.minectl.ediri.online` and `get.minectl.dev`:
+   `bedrock-version.minectl.ediri.online` and `get.minectl.dev`.
+
+   The old Java service is named `minect-java-version`. This is a typo from
+   the original Cloud Console deploy (#27). The Terraform-managed service is
+   `minectl-java-version`. Step 6 creates it.
 
    ```bash
    for domain in java-version.minectl.ediri.online \
@@ -69,7 +73,7 @@ CI builds and pushes the images, so the bootstrap needs no local Docker.
        --project minectl-fn --region europe-west4 --quiet
    done
 
-   for service in minectl-java-version minectl-bedrock-version \
+   for service in minect-java-version minectl-bedrock-version \
        minectl-install-script; do
      gcloud run services delete "$service" \
        --project minectl-fn --region europe-west4 --quiet
@@ -135,7 +139,11 @@ CI builds and pushes the images, so the bootstrap needs no local Docker.
 
    These are repository variables, not secrets. They hold no credentials.
 
-5. Run the `build` workflow on `main` to build and push the three images:
+5. Run the `build` workflow on `main` to build and push the three images.
+
+   Google IAM changes are eventually consistent. Wait a few minutes after
+   step 3 before you start the workflow. Otherwise the `docker` jobs can fail
+   in `google-github-actions/auth`, see [Troubleshooting](#troubleshooting).
 
    ```bash
    gh workflow run build --repo dirien/minectl-fn --ref main
@@ -169,6 +177,19 @@ pulumi stack tag ls -s ediri/minectl-fn/prod
 
 The output must show `terraform:execution-mode  local`. If not, set the tag
 as shown in Bootstrap step 2.
+
+An error like `Permission 'iam.serviceAccounts.getAccessToken' denied` in the
+`google-github-actions/auth` step right after the bootstrap means that the
+IAM binding from Bootstrap step 3 is not effective yet. Google IAM changes can
+take several minutes. Wait a few minutes, then rerun the failed jobs:
+
+```bash
+gh run list --repo dirien/minectl-fn --workflow build   # shows the run id
+gh run rerun <run-id> --failed --repo dirien/minectl-fn
+```
+
+To avoid the error, wait before you start the workflow, as Bootstrap step 5
+says.
 
 ## Deploy a new image
 
