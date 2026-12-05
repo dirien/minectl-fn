@@ -1,9 +1,10 @@
 module github.com/minectl-fn
 
-go 1.17
+go 1.23.0
 
 require (
-	github.com/go-resty/resty/v2 v2.6.0
-	github.com/gorilla/mux v1.8.0
-	golang.org/x/net v0.0.0-20210716203947-853a461950ff // indirect
+	github.com/go-resty/resty/v2 v2.17.2
+	github.com/gorilla/mux v1.8.1
 )
+
+require golang.org/x/net v0.43.0 // indirect
