@@ -73,6 +73,11 @@ curl -sLS https://get.minectl.dev | sudo sh
 curl -sLS https://get.minectl.dev | sh
 ```
 
+## Infrastructure 🏗️
+
+The Cloud Run services, their custom domains and the Artifact Registry repository are managed with Terraform in
+[`infra/`](infra/README.md).
+
 ### Libraries & Tools 🔥
 
 - https://github.com/go-resty/resty

@@ -15,3 +15,9 @@
 # vendor/
 **/bin/
 .idea
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfplan

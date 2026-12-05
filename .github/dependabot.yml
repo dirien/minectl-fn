@@ -34,3 +34,15 @@ updates:
       docker:
         patterns:
           - "*"
+
+  # Covers the Terraform providers pinned in infra/.terraform.lock.hcl.
+  - package-ecosystem: terraform
+    directory: /infra
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+    groups:
+      terraform:
+        patterns:
+          - "*"
